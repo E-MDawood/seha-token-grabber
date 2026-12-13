@@ -92,6 +92,8 @@ VITE_DEV_TOKEN=<token>
 Each project tab also stores its own run configuration:
 
 - Environment dropdown (DEV, QA, STAGING, PROD)
+  - Switching environment rewrites the domain in the iframe URL pattern (devclan.io → qaclan.io → leanstg.io → seha.sa), e.g. `pal.devclan.io` becomes `pal.qaclan.io`. A custom host with no known environment domain is left as is.
+  - Users are separate per environment: users added under DEV are not shown under QA until you add them there.
 - Service name input (default: خدمات مركز التأمين الصحي الوطني)
 - Iframe URL pattern input (default: eligibility-engine.devclan.io)
 - Close test window after run toggle
@@ -244,8 +246,10 @@ or
 
 - token-grabber-projects
   Stores project tab metadata, active tab, and project paths.
+- token-grabber-users:<ProjectName>:<ENV>
+  Stores users for each project tab and environment (DEV, QA, STAGING, PROD).
 - token-grabber-users:<ProjectName>
-  Stores users for each project tab.
+  Legacy key (migrated into the project's currently selected environment).
 - token-grabber-users
   Legacy key (migrated into project-aware storage).
 
