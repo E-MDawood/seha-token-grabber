@@ -2,7 +2,7 @@ import Head from "next/head";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flowTemplate } from "../flows.config";
 import type { UserProfile } from "../flows.config";
-import { SEHA_ENVIRONMENTS } from "../flows.config";
+import { SEHA_ENVIRONMENTS, switchPatternEnvironment } from "../flows.config";
 import type { SehaEnvironment } from "../flows.config";
 import { DEFAULT_SERVICE_NAME } from "../flows.config";
 import { DEFAULT_IFRAME_URL_PATTERN } from "../flows.config";
@@ -138,8 +138,50 @@ function getEnvironmentBaseUrl(environment: SehaEnvironment): string {
   );
 }
 
-function userStorageKey(projectName: string) {
+// Users are kept separately per project *and* per environment, so DEV users
+// never show up under QA and vice versa.
+function userStorageKey(projectName: string, environment: SehaEnvironment) {
+  return `token-grabber-users:${projectName}:${environment}`;
+}
+
+// Before users were split by environment they lived under this key.
+function legacyUserStorageKey(projectName: string) {
   return `token-grabber-users:${projectName}`;
+}
+
+/**
+ * Moves a project's pre-environment users into the environment the project
+ * is currently set to, so nothing is lost after upgrading.
+ */
+function migrateLegacyUsers(meta: ProjectsMeta) {
+  for (const name of meta.names) {
+    const legacyKey = legacyUserStorageKey(name);
+    const raw = localStorage.getItem(legacyKey);
+    if (raw === null) continue;
+    const env = normalizeTabConfig(meta.configs?.[name]).environment;
+    const targetKey = userStorageKey(name, env);
+    if (localStorage.getItem(targetKey) === null) {
+      localStorage.setItem(targetKey, raw);
+    }
+    localStorage.removeItem(legacyKey);
+  }
+}
+
+function removeAllUsers(projectName: string) {
+  for (const env of SEHA_ENVIRONMENTS) {
+    localStorage.removeItem(userStorageKey(projectName, env.key));
+  }
+  localStorage.removeItem(legacyUserStorageKey(projectName));
+}
+
+function moveAllUsers(oldName: string, newName: string) {
+  for (const env of SEHA_ENVIRONMENTS) {
+    const data = localStorage.getItem(userStorageKey(oldName, env.key));
+    if (data !== null) {
+      localStorage.setItem(userStorageKey(newName, env.key), data);
+    }
+    localStorage.removeItem(userStorageKey(oldName, env.key));
+  }
 }
 
 function loadProjectsMeta(): ProjectsMeta {
@@ -159,13 +201,19 @@ function migrateOldStorage(): ProjectsMeta {
   const defaultName = "Project Name";
   const existing = loadProjectsMeta();
 
-  if (existing.names.length > 0) return existing;
+  if (existing.names.length > 0) {
+    migrateLegacyUsers(existing);
+    return existing;
+  }
 
   const oldRaw = localStorage.getItem(OLD_STORAGE_KEY);
   const meta: ProjectsMeta = { names: [defaultName], active: defaultName };
 
   if (oldRaw) {
-    localStorage.setItem(userStorageKey(defaultName), oldRaw);
+    localStorage.setItem(
+      userStorageKey(defaultName, DEFAULT_TAB_CONFIG.environment),
+      oldRaw,
+    );
     localStorage.removeItem(OLD_STORAGE_KEY);
   }
 
@@ -173,18 +221,32 @@ function migrateOldStorage(): ProjectsMeta {
   return meta;
 }
 
-function loadUsers(projectName: string): UserProfile[] {
+function loadUsers(
+  projectName: string,
+  environment: SehaEnvironment,
+): UserProfile[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = localStorage.getItem(userStorageKey(projectName));
+    const raw = localStorage.getItem(userStorageKey(projectName, environment));
     return raw ? JSON.parse(raw) : [];
   } catch {
     return [];
   }
 }
 
-function saveUsers(projectName: string, users: UserProfile[]) {
-  localStorage.setItem(userStorageKey(projectName), JSON.stringify(users));
+function saveUsers(
+  projectName: string,
+  environment: SehaEnvironment,
+  users: UserProfile[],
+) {
+  localStorage.setItem(
+    userStorageKey(projectName, environment),
+    JSON.stringify(users),
+  );
+}
+
+function projectEnvironment(meta: ProjectsMeta, name: string): SehaEnvironment {
+  return normalizeTabConfig(meta.configs?.[name]).environment;
 }
 
 function downloadJson(fileName: string, data: unknown) {
@@ -204,13 +266,23 @@ function downloadJson(fileName: string, data: unknown) {
 // ---------------------------------------------------------------------------
 
 const WORKSPACE_FORMAT = "seha-token-grabber-workspace";
-const WORKSPACE_VERSION = 1;
+// v1: one `users` list per project. v2: `usersByEnv`, one list per environment.
+const WORKSPACE_VERSION = 2;
+
+type UsersByEnv = Partial<Record<SehaEnvironment, UserProfile[]>>;
 
 interface WorkspaceProject {
   name: string;
   path: string;
   config: TabConfig;
-  users: UserProfile[];
+  usersByEnv: UsersByEnv;
+}
+
+function countUsers(usersByEnv: UsersByEnv): number {
+  return Object.values(usersByEnv).reduce(
+    (n, list) => n + (list?.length ?? 0),
+    0,
+  );
 }
 
 interface WorkspaceFile {
@@ -232,12 +304,19 @@ function buildWorkspaceFile(): WorkspaceFile {
     exportedAt: new Date().toISOString(),
     loginPathKey: loadLoginPathKey(),
     activeProject: meta.active,
-    projects: meta.names.map((name) => ({
-      name,
-      path: meta.paths?.[name] ?? "",
-      config: normalizeTabConfig(meta.configs?.[name]),
-      users: loadUsers(name),
-    })),
+    projects: meta.names.map((name) => {
+      const usersByEnv: UsersByEnv = {};
+      for (const env of SEHA_ENVIRONMENTS) {
+        const list = loadUsers(name, env.key);
+        if (list.length > 0) usersByEnv[env.key] = list;
+      }
+      return {
+        name,
+        path: meta.paths?.[name] ?? "",
+        config: normalizeTabConfig(meta.configs?.[name]),
+        usersByEnv,
+      };
+    }),
   };
 }
 
@@ -278,11 +357,27 @@ function parseWorkspaceFile(text: string): WorkspaceFile {
     const rec = p as Record<string, unknown>;
     const name = typeof rec.name === "string" ? rec.name.trim() : "";
     if (!name) continue;
+    const config = normalizeTabConfig(
+      rec.config as Partial<TabConfig> | undefined,
+    );
+    const usersByEnv: UsersByEnv = {};
+    if (rec.usersByEnv && typeof rec.usersByEnv === "object") {
+      const raw = rec.usersByEnv as Record<string, unknown>;
+      for (const env of SEHA_ENVIRONMENTS) {
+        const list = normalizeImportedUsers(raw[env.key]);
+        if (list.length > 0) usersByEnv[env.key] = list;
+      }
+    } else {
+      // v1 file: a single users list, which belonged to the project's
+      // environment at export time.
+      const list = normalizeImportedUsers(rec.users);
+      if (list.length > 0) usersByEnv[config.environment] = list;
+    }
     byName.set(name, {
       name,
       path: typeof rec.path === "string" ? rec.path : "",
-      config: normalizeTabConfig(rec.config as Partial<TabConfig> | undefined),
-      users: normalizeImportedUsers(rec.users),
+      config,
+      usersByEnv,
     });
   }
   const projects = [...byName.values()];
@@ -316,7 +411,7 @@ function applyWorkspaceFile(file: WorkspaceFile, mode: WorkspaceImportMode) {
 
   if (mode === "replace") {
     for (const name of current.names) {
-      localStorage.removeItem(userStorageKey(name));
+      removeAllUsers(name);
     }
     names = importedNames;
     paths = {};
@@ -338,7 +433,12 @@ function applyWorkspaceFile(file: WorkspaceFile, mode: WorkspaceImportMode) {
   for (const p of file.projects) {
     paths[p.name] = p.path;
     configs[p.name] = p.config;
-    saveUsers(p.name, p.users);
+    // An imported project replaces that project's users in every environment.
+    removeAllUsers(p.name);
+    for (const env of SEHA_ENVIRONMENTS) {
+      const list = p.usersByEnv[env.key];
+      if (list && list.length > 0) saveUsers(p.name, env.key, list);
+    }
   }
 
   saveProjectsMeta({ names, active, paths, configs });
@@ -952,7 +1052,9 @@ export default function Home() {
     const active = meta.active || meta.names[0] || "";
     setActiveProject(active);
 
-    const loaded = active ? loadUsers(active) : [];
+    const loaded = active
+      ? loadUsers(active, hydratedConfigs[active]?.environment ?? "DEV")
+      : [];
     setUsers(loaded);
     const initial: Record<string, FlowState> = {};
     for (const u of loaded) initial[u.id] = { status: "idle" };
@@ -970,7 +1072,7 @@ export default function Home() {
     const meta = loadProjectsMeta();
     saveProjectsMeta({ ...meta, active: name });
 
-    const loaded = loadUsers(name);
+    const loaded = loadUsers(name, projectEnvironment(meta, name));
     setUsers(loaded);
     const initial: Record<string, FlowState> = {};
     for (const u of loaded) initial[u.id] = { status: "idle" };
@@ -980,9 +1082,11 @@ export default function Home() {
   const persistUsers = useCallback(
     (next: UserProfile[]) => {
       setUsers(next);
-      if (activeProject) saveUsers(activeProject, next);
+      if (activeProject) {
+        saveUsers(activeProject, activeTabConfig.environment, next);
+      }
     },
-    [activeProject],
+    [activeProject, activeTabConfig.environment],
   );
 
   const updateState = (id: string, patch: Partial<FlowState>) => {
@@ -1007,7 +1111,6 @@ export default function Home() {
       active: name,
       configs: nextConfigs,
     });
-    saveUsers(name, []);
     switchProject(name);
     setTabDialog(null);
   };
@@ -1017,9 +1120,7 @@ export default function Home() {
       setTabDialog(null);
       return;
     }
-    const data = localStorage.getItem(userStorageKey(oldName));
-    if (data) localStorage.setItem(userStorageKey(newName), data);
-    localStorage.removeItem(userStorageKey(oldName));
+    moveAllUsers(oldName, newName);
 
     const next = projects.map((p) => (p === oldName ? newName : p));
     setProjects(next);
@@ -1059,7 +1160,7 @@ export default function Home() {
 
   const handleDeleteProject = (name: string) => {
     if (projects.length <= 1) return;
-    localStorage.removeItem(userStorageKey(name));
+    removeAllUsers(name);
     const next = projects.filter((p) => p !== name);
     setProjects(next);
     setDeletingProject(null);
@@ -1093,16 +1194,34 @@ export default function Home() {
 
   const handleTabConfigChange = (patch: Partial<TabConfig>) => {
     if (!activeProject) return;
-    const nextConfigs = {
-      ...projectConfigs,
-      [activeProject]: normalizeTabConfig({
-        ...(projectConfigs[activeProject] ?? DEFAULT_TAB_CONFIG),
-        ...patch,
-      }),
-    };
+    const current = normalizeTabConfig(projectConfigs[activeProject]);
+    const envChanged =
+      patch.environment !== undefined &&
+      patch.environment !== current.environment;
+
+    const nextConfig = normalizeTabConfig({ ...current, ...patch });
+    if (envChanged) {
+      // Point the iframe pattern at the new environment's domain,
+      // e.g. pal.devclan.io → pal.qaclan.io.
+      nextConfig.iframeUrlPattern = switchPatternEnvironment(
+        nextConfig.iframeUrlPattern,
+        nextConfig.environment,
+      );
+    }
+
+    const nextConfigs = { ...projectConfigs, [activeProject]: nextConfig };
     setProjectConfigs(nextConfigs);
     const meta = loadProjectsMeta();
     saveProjectsMeta({ ...meta, configs: nextConfigs });
+
+    if (envChanged) {
+      // Each environment has its own users: show the new environment's list.
+      const loaded = loadUsers(activeProject, nextConfig.environment);
+      setUsers(loaded);
+      const initial: Record<string, FlowState> = {};
+      for (const u of loaded) initial[u.id] = { status: "idle" };
+      setStates((prev) => ({ ...prev, ...initial }));
+    }
   };
 
   // Group users by category
@@ -1155,10 +1274,14 @@ export default function Home() {
   const userCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const p of projects) {
-      counts[p] = p === activeProject ? users.length : loadUsers(p).length;
+      counts[p] =
+        p === activeProject
+          ? users.length
+          : loadUsers(p, normalizeTabConfig(projectConfigs[p]).environment)
+              .length;
     }
     return counts;
-  }, [projects, activeProject, users]);
+  }, [projects, activeProject, users, projectConfigs]);
 
   const filteredProjects = useMemo(() => {
     const q = projectSearch.trim().toLowerCase();
@@ -1185,8 +1308,10 @@ export default function Home() {
   // --- Per-project Export / Import (users only) ---
 
   const exportProjectUsers = (projectName: string) => {
-    const data = projectName === activeProject ? users : loadUsers(projectName);
-    downloadJson(`${projectName || "Project"} Users.json`, data);
+    const env = normalizeTabConfig(projectConfigs[projectName]).environment;
+    const data =
+      projectName === activeProject ? users : loadUsers(projectName, env);
+    downloadJson(`${projectName || "Project"} ${env} Users.json`, data);
   };
 
   const handleExport = () => exportProjectUsers(activeProject);
@@ -1822,7 +1947,8 @@ export default function Home() {
           {users.length === 0 && (
             <div className="flex flex-col items-center justify-center py-20 text-muted-foreground">
               <p className="text-base">
-                No users yet. Click &quot;Add User&quot; to get started.
+                No users in {activeTabConfig.environment} yet. Click &quot;Add
+                User&quot; to get started.
               </p>
             </div>
           )}
@@ -1997,7 +2123,7 @@ export default function Home() {
               contains {workspaceImport?.file.projects.length ?? 0} project(s)
               and{" "}
               {workspaceImport?.file.projects.reduce(
-                (n, p) => n + p.users.length,
+                (n, p) => n + countUsers(p.usersByEnv),
                 0,
               ) ?? 0}{" "}
               user(s)
@@ -2013,6 +2139,7 @@ export default function Home() {
           <ul className="max-h-60 overflow-y-auto rounded-lg border border-border divide-y divide-border">
             {workspaceImport?.file.projects.map((p) => {
               const exists = projects.includes(p.name);
+              const userCount = countUsers(p.usersByEnv);
               return (
                 <li
                   key={p.name}
@@ -2022,7 +2149,7 @@ export default function Home() {
                     {p.name}
                   </span>
                   <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                    {p.users.length} user{p.users.length === 1 ? "" : "s"}
+                    {userCount} user{userCount === 1 ? "" : "s"}
                   </span>
                   <Badge
                     variant={exists ? "secondary" : "outline"}

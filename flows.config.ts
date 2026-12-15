@@ -65,12 +65,53 @@ export const SEHA_ENVIRONMENTS: Array<{
   key: SehaEnvironment;
   label: string;
   baseUrl: string;
+  // Root domain the environment's apps live under. Switching environment
+  // swaps this part of the iframe URL pattern (pal.devclan.io → pal.qaclan.io).
+  domain: string;
 }> = [
-  { key: "DEV", label: "DEV", baseUrl: "https://seha.devclan.io" },
-  { key: "QA", label: "QA", baseUrl: "https://seha.qaclan.io" },
-  { key: "STAGING", label: "STAGING", baseUrl: "https://seha.leanstg.io" },
-  { key: "PROD", label: "PROD", baseUrl: "https://www.seha.sa" },
+  {
+    key: "DEV",
+    label: "DEV",
+    baseUrl: "https://seha.devclan.io",
+    domain: "devclan.io",
+  },
+  {
+    key: "QA",
+    label: "QA",
+    baseUrl: "https://seha.qaclan.io",
+    domain: "qaclan.io",
+  },
+  {
+    key: "STAGING",
+    label: "STAGING",
+    baseUrl: "https://seha.leanstg.io",
+    domain: "leanstg.io",
+  },
+  { key: "PROD", label: "PROD", baseUrl: "https://www.seha.sa", domain: "seha.sa" },
 ];
+
+/**
+ * Rewrites the environment domain inside an iframe URL pattern so it points
+ * at `target`. Patterns that contain no known environment domain (a custom
+ * host) are returned unchanged.
+ */
+export function switchPatternEnvironment(
+  pattern: string,
+  target: SehaEnvironment,
+): string {
+  const targetDomain = SEHA_ENVIRONMENTS.find((e) => e.key === target)?.domain;
+  if (!targetDomain) return pattern;
+  for (const env of SEHA_ENVIRONMENTS) {
+    // Match the domain only at a host boundary (start, ".", "/" or "://"),
+    // so "seha.sa" never matches inside an unrelated host.
+    const escaped = env.domain.replace(/\./g, "\\.");
+    const re = new RegExp(`(^|[./])${escaped}(?=$|[/:?#])`);
+    if (re.test(pattern)) {
+      return pattern.replace(re, `$1${targetDomain}`);
+    }
+  }
+  return pattern;
+}
 
 export type LoginPathKey = "default" | "custom";
 
